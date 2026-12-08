@@ -3,6 +3,8 @@
 #include "UnitTest++.h"
 #include <string>
 #include <memory>
+#include <map>
+#include <vector>
 
 #include "componentTests.h"
 #include "INodeContextFake.h"
@@ -37,6 +39,28 @@ namespace Kernel
         void UpdateLocalMatureMortalityProbability( float dt )
         {
             VectorPopulation::UpdateLocalMatureMortalityProbability( dt );
+        }
+        void AddMaleCohort( uint32_t vectorID, const VectorGenome& rGenome, uint32_t num )
+        {
+            MaleQueues.add( VectorCohortMale::CreateCohort( vectorID, 0.0f, 1.0f, 0.0f, num, rGenome, m_SpeciesIndex ), 0.0f, true );
+        }
+        void ResetMalesToUnmated()
+        {
+            BuildMaleMatingCDF( true );
+        }
+        uint32_t GetUnmatedMaleTotal() const
+        {
+            return m_UnmatedMaleTotal;
+        }
+        VectorCohortMale* SelectMaleMatingCohort( bool markAsMated )
+        {
+            auto it = VectorPopulation::SelectMaleMatingCohort();
+            VectorCohortMale* p_male_cohort = *it;
+            if( markAsMated )
+            {
+                UpdateMaleMatingCDF( it );
+            }
+            return p_male_cohort;
         }
     };
 }
@@ -829,6 +853,91 @@ SUITE( VectorPopulationTest )
         CHECK_CLOSE( 0.0f,     probs.successful_feed_artifical_diet, 0.0f );
         CHECK_CLOSE( 0.41140f, probs.successful_feed_attempt_indoor, EPSILON );
         CHECK_CLOSE( 0.23298f, probs.successful_feed_attempt_outdoor, EPSILON );
+    }
+
+    // -----------------------------------------------------------------------------------
+    // --- Creates a population with no initial vectors and adds three male cohorts of
+    // --- 1, 2, and 3 males.  The cohorts differ by genome so that they do not get merged.
+    // -----------------------------------------------------------------------------------
+    static const uint32_t NUM_MALE_COHORTS = 3;
+
+    MyVectorPopulation* CreatePopulationWithMaleCohorts( INodeContextFake* pNodeContext,
+                                                         std::map<VectorGameteBitPair_t, uint32_t>* pGenomeToCohortIndex )
+    {
+        MyVectorPopulation* p_vp = (MyVectorPopulation*)MyVectorPopulation::CreatePopulation( pNodeContext, 0, 0 );
+
+        for( uint32_t i = 0; i < NUM_MALE_COHORTS; ++i )
+        {
+            VectorGenome genome;
+            genome.SetLocus( 0, 0, 1 ); //male
+            genome.SetLocus( 1, 0, uint8_t( i ) );
+
+            p_vp->AddMaleCohort( i + 1, genome, i + 1 );
+            ( *pGenomeToCohortIndex )[ genome.GetBits() ] = i;
+        }
+        return p_vp;
+    }
+
+    TEST_FIXTURE( VectorPopulationFixture, TestSelectMaleMatingCohortIsUniform )
+    {
+        // --------------------------------------------------------------------------------
+        // --- Every unmated male should be equally likely to be selected, so a cohort
+        // --- should be selected in proportion to its number of unmated males.  The check
+        // --- uses few males because an off-by-one in the draw gives the first cohort up
+        // --- to half a male too much and the last cohort up to half a male too little.
+        // --- With 1, 2, and 3 males that would be 0.250, 0.333, 0.417 of the selections
+        // --- instead of 0.167, 0.333, 0.500.
+        // --------------------------------------------------------------------------------
+        INodeContextFake node_context;
+        std::map<VectorGameteBitPair_t, uint32_t> genome_to_cohort_index;
+        std::unique_ptr<MyVectorPopulation> p_vp( CreatePopulationWithMaleCohorts( &node_context, &genome_to_cohort_index ) );
+
+        p_vp->ResetMalesToUnmated();
+        CHECK_EQUAL( NUM_MALE_COHORTS, p_vp->GetMaleQueue().size() );
+        CHECK_EQUAL( 6, p_vp->GetUnmatedMaleTotal() );
+
+        uint32_t num_selections = 60000;
+        std::vector<uint32_t> num_selected( NUM_MALE_COHORTS, 0 );
+        for( uint32_t i = 0; i < num_selections; ++i )
+        {
+            VectorCohortMale* p_male_cohort = p_vp->SelectMaleMatingCohort( false );
+            num_selected[ genome_to_cohort_index.at( p_male_cohort->GetGenome().GetBits() ) ] += 1;
+        }
+        CHECK_EQUAL( 6, p_vp->GetUnmatedMaleTotal() );
+
+        // the standard deviation of each fraction is about 0.002
+        CHECK_CLOSE( 1.0 / 6.0, double( num_selected[ 0 ] ) / double( num_selections ), 0.01 );
+        CHECK_CLOSE( 2.0 / 6.0, double( num_selected[ 1 ] ) / double( num_selections ), 0.01 );
+        CHECK_CLOSE( 3.0 / 6.0, double( num_selected[ 2 ] ) / double( num_selections ), 0.01 );
+    }
+
+    TEST_FIXTURE( VectorPopulationFixture, TestSelectMaleMatingCohortUntilAllMated )
+    {
+        // --------------------------------------------------------------------------------
+        // --- A male mates once between resets.  Cohorts whose males have all mated stay
+        // --- in the list being searched, so check that they are not selected again and
+        // --- that the males are used up exactly, whatever order they are selected in.
+        // --------------------------------------------------------------------------------
+        INodeContextFake node_context;
+        std::map<VectorGameteBitPair_t, uint32_t> genome_to_cohort_index;
+        std::unique_ptr<MyVectorPopulation> p_vp( CreatePopulationWithMaleCohorts( &node_context, &genome_to_cohort_index ) );
+
+        for( uint32_t i = 0; i < 1000; ++i )
+        {
+            p_vp->ResetMalesToUnmated();
+            CHECK_EQUAL( 6, p_vp->GetUnmatedMaleTotal() );
+
+            std::vector<uint32_t> num_selected( NUM_MALE_COHORTS, 0 );
+            while( p_vp->GetUnmatedMaleTotal() > 0 )
+            {
+                VectorCohortMale* p_male_cohort = p_vp->SelectMaleMatingCohort( true );
+                num_selected[ genome_to_cohort_index.at( p_male_cohort->GetGenome().GetBits() ) ] += 1;
+            }
+
+            CHECK_EQUAL( 1, num_selected[ 0 ] );
+            CHECK_EQUAL( 2, num_selected[ 1 ] );
+            CHECK_EQUAL( 3, num_selected[ 2 ] );
+        }
     }
 
 #ifdef DANB
