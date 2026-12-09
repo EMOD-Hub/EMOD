@@ -1773,23 +1773,18 @@ namespace Kernel
         // ---------------------------------------------------------------
         // --- Select a male cohort based on the cumulative unmated count.
         // ---------------------------------------------------------------
-        uint32_t ran = uint32_t( round( m_context->GetRng()->e() * float(m_UnmatedMaleTotal) ) );
+        // --- Draw an integer uniformly from 1 to m_UnmatedMaleTotal so that every unmated male
+        // --- is equally likely.  Rounding a float draw gave the first cohort half a male extra
+        // --- and the last cohort half a male less.
+        uint32_t ran = 1 + m_context->GetRng()->uniformZeroToN32( m_UnmatedMaleTotal );
         auto it = std::lower_bound(m_MaleMatingCDF.begin(), m_MaleMatingCDF.end(), ran, CompareMaleGenomeDist );
         release_assert( it != m_MaleMatingCDF.end() );
 
         // ------------------------------------------------------------------------------
-        // --- If lower_bound() selects a cohort where everyone has already mated, then
-        // --- find the next/nearby cohort that still has unmated males.
+        // --- A cohort where everyone has already mated has the same cumulative count as
+        // --- the cohort before it (or zero if it is first), so with ran >= 1 lower_bound()
+        // --- cannot select it.
         // ------------------------------------------------------------------------------
-        bool go_forward = ( *it )->GetUnmatedCountCDF() < m_UnmatedMaleTotal;
-        while( ( *it )->GetUnmatedCount() == 0)
-        {
-            if( go_forward )
-                ++it;
-            else
-                --it;
-        }
-        release_assert( it != m_MaleMatingCDF.end() );
         release_assert((*it)->GetUnmatedCount() > 0 );
 
         return it;
